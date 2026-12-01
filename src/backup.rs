@@ -91,6 +91,8 @@ pub fn extract(b: &Backup) -> Result<PathBuf, String> {
 }
 
 pub fn human(n: u64) -> String {
+    if n < 1024 { return format!("{n} B"); }
+    if n < 1_048_576 { return format!("{:.1} KB", n as f64 / 1024.0); }
     let mb = n as f64 / 1_048_576.0;
     if mb >= 1024.0 { format!("{:.2} GB", mb / 1024.0) } else { format!("{:.1} MB", mb) }
 }

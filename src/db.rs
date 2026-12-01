@@ -13,6 +13,14 @@ pub struct Obj {
     pub nc: i32,
 }
 
+pub struct GpLink {
+    pub target: usize, // object index carrying the gPLink
+    pub guid: String,  // lower case, no braces
+    pub enabled: bool,
+    pub enforced: bool,
+    pub order: usize,
+}
+
 pub struct Db {
     dt: Table, // must drop before _ese
     _ese: Ese,
@@ -27,6 +35,8 @@ pub struct Db {
     attr_syntax: HashMap<u32, u32>,
     link_names: HashMap<u32, String>,
     links: HashMap<i32, Vec<(u32, i32)>>,
+    pub gpos: Vec<(usize, String)>, // object index, displayName
+    pub gp_links: Vec<GpLink>,
 }
 unsafe impl Send for Db {}
 
@@ -105,6 +115,8 @@ impl Db {
             by_num.get(&n).and_then(|&(id, _, cp)| dt.get(id, 1).map(|b| text(&b, cp)))
         };
 
+        let mut gpl: Vec<(usize, String)> = vec![];
+        let mut gpo_c: Vec<(usize, String)> = vec![];
         let mut objs: Vec<Obj> = vec![];
         let mut class_names = HashMap::new();
         let mut attr_names = HashMap::new();
@@ -136,6 +148,12 @@ impl Db {
             } else if classes.contains(&196621) {
                 // classSchema
                 if let (Some(g), Some(n)) = (u(id_of(131094)), s(131532)) { class_names.insert(g, n); }
+            }
+            if let Some(g) = s(590715) {
+                if !g.trim().is_empty() { gpl.push((objs.len(), g)); }
+            }
+            if name.len() == 38 && name.starts_with('{') && name.ends_with('}') {
+                gpo_c.push((objs.len(), s(13).unwrap_or_default()));
             }
             objs.push(Obj { dnt, pdnt, name, rdn, classes, deleted, nc });
             if objs.len() % 5000 == 0 { prog(format!("Reading objects... {}", objs.len())); }
@@ -179,8 +197,34 @@ impl Db {
             .collect();
 
         prog(format!("Done: {} objects", objs.len()));
-        Ok(Db { dt, _ese: ese, att_cols, objs, idx, children, tree_kids, roots,
-                class_names, attr_names, attr_syntax, link_names, links })
+        let mut db = Db { dt, _ese: ese, att_cols, objs, idx, children, tree_kids, roots,
+                class_names, attr_names, attr_syntax, link_names, links,
+                gpos: vec![], gp_links: vec![] };
+        let mut gpos: Vec<(usize, String)> = gpo_c
+            .into_iter()
+            .filter(|(i, _)| db.class_of(*i).eq_ignore_ascii_case("groupPolicyContainer"))
+            .collect();
+        gpos.sort_by_key(|(i, n)| (if n.is_empty() { db.objs[*i].name.clone() } else { n.clone() }).to_lowercase());
+        let mut gp_links = vec![];
+        for (tgt, g) in &gpl {
+            let segs: Vec<&str> = g.split('[').filter(|x| !x.trim().is_empty()).collect();
+            let n = segs.len();
+            for (k, seg) in segs.iter().enumerate() {
+                let seg = seg.trim().trim_end_matches(']');
+                let (path, opt) = seg.rsplit_once(';').unwrap_or((seg, "0"));
+                let guid = path.split('{').nth(1).and_then(|x| x.split('}').next()).unwrap_or("").to_lowercase();
+                let o: u32 = opt.trim().parse().unwrap_or(0);
+                gp_links.push(GpLink { target: *tgt, guid, enabled: o & 1 == 0, enforced: o & 2 != 0, order: n - k });
+            }
+        }
+        db.gpos = gpos;
+        db.gp_links = gp_links;
+        Ok(db)
+    }
+
+    pub fn gpo_links(&self, guid: &str) -> Vec<&GpLink> {
+        let g = guid.trim_matches(|c| c == '{' || c == '}').to_lowercase();
+        self.gp_links.iter().filter(|l| l.guid == g).collect()
     }
 
     pub fn dn(&self, dnt: i32) -> String {

@@ -11,10 +11,13 @@ use i18n::{t, Lang, K};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+#[derive(PartialEq, Clone, Copy)]
+enum View { Dir, Gpo }
+
 enum Msg {
     Backups(Result<Vec<Backup>, String>),
     Progress(String),
-    Loaded(Result<Box<Db>, String>),
+    Loaded(Result<(Box<Db>, Option<PathBuf>), String>),
 }
 
 struct App {
@@ -34,6 +37,11 @@ struct App {
     list: Vec<usize>,
     list_key: Option<(Option<i32>, String)>,
     attrs: Vec<(String, String)>,
+    view: View,
+    gpo_sel: Option<usize>,
+    gpo_filter: String,
+    gpo_files: Vec<(String, u64)>,
+    policies: Option<PathBuf>,
 }
 
 impl Default for App {
@@ -56,6 +64,11 @@ impl Default for App {
             list: vec![],
             list_key: None,
             attrs: vec![],
+            view: View::Dir,
+            gpo_sel: None,
+            gpo_filter: String::new(),
+            gpo_files: vec![],
+            policies: None,
         }
     }
 }
@@ -72,14 +85,46 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn open_backup(b: &Backup, tx: &Sender<Msg>, ctx: &egui::Context) -> Result<Box<Db>, String> {
+fn find_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if e.file_name().to_string_lossy().eq_ignore_ascii_case(name) { return Some(p); }
+            if let Some(f) = find_dir(&p, name) { return Some(f); }
+        }
+    }
+    None
+}
+
+fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
+    if out.len() > 5000 { return; }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() { walk(base, &p, out); } else {
+                let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().to_string();
+                out.push((rel, e.metadata().map(|m| m.len()).unwrap_or(0)));
+            }
+        }
+    }
+}
+
+fn gpo_files(dir: &Path) -> Vec<(String, u64)> {
+    let mut v = vec![];
+    walk(dir, dir, &mut v);
+    v.sort();
+    v
+}
+
+fn open_backup(b: &Backup, tx: &Sender<Msg>, ctx: &egui::Context) -> Result<(Box<Db>, Option<PathBuf>), String> {
     let prog = |s: String| { let _ = tx.send(Msg::Progress(s)); ctx.request_repaint(); };
     prog("Extracting...".into());
     let dir = backup::extract(b)?;
     let dit = find_file(&dir, "ntds.dit").ok_or("ntds.dit not found in backup")?;
     let work = std::env::temp_dir().join("adbackup-explorer").join("ese-work");
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    Db::load(&dit, &work, &prog).map(Box::new)
+    let policies = find_dir(&dir, "Policies");
+    Db::load(&dit, &work, &prog).map(|d| (Box::new(d), policies))
 }
 
 fn tree(ui: &mut egui::Ui, db: &Db, i: usize, sel: &mut Option<i32>) {
@@ -138,8 +183,11 @@ impl App {
                 Msg::Loaded(r) => {
                     self.busy = false;
                     match r {
-                        Ok(d) => {
+                        Ok((d, pol)) => {
                             self.db = Some(d);
+                            self.policies = pol;
+                            self.gpo_sel = None;
+                            self.gpo_files.clear();
                             self.cont = None;
                             self.obj = None;
                             self.shown_obj = None;
@@ -205,6 +253,8 @@ impl App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(t(l, K::Title));
+                ui.selectable_value(&mut self.view, View::Dir, t(l, K::TabDir));
+                ui.selectable_value(&mut self.view, View::Gpo, t(l, K::TabGpo));
                 if ui.button(t(l, K::Close)).clicked() {
                     self.db = None;
                     self.attrs.clear();
@@ -237,13 +287,35 @@ impl App {
         }
         let db: &Db = db;
 
-        egui::SidePanel::left("tree").resizable(true).default_width(320.0).show(ctx, |ui| {
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                let mut sel = self.cont;
-                for &r in &db.roots { tree(ui, db, r, &mut sel); }
-                if sel != self.cont { self.cont = sel; self.obj = sel; self.search.clear(); }
+        if self.view == View::Dir {
+            egui::SidePanel::left("tree").resizable(true).default_width(320.0).show(ctx, |ui| {
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    let mut sel = self.cont;
+                    for &r in &db.roots { tree(ui, db, r, &mut sel); }
+                    if sel != self.cont { self.cont = sel; self.obj = sel; self.search.clear(); }
+                });
             });
-        });
+        } else {
+            egui::SidePanel::left("gpos").resizable(true).default_width(360.0).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(t(l, K::Search));
+                    ui.text_edit_singleline(&mut self.gpo_filter);
+                });
+                let f = self.gpo_filter.trim().to_lowercase();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    for (k, (i, dn)) in db.gpos.iter().enumerate() {
+                        let o = &db.objs[*i];
+                        let name = if dn.is_empty() { o.name.clone() } else { dn.clone() };
+                        if !f.is_empty() && !name.to_lowercase().contains(&f) && !o.name.to_lowercase().contains(&f) { continue; }
+                        if ui.selectable_label(self.gpo_sel == Some(k), format!("📜 {name}")).clicked() {
+                            self.gpo_sel = Some(k);
+                            self.obj = Some(o.dnt);
+                            self.gpo_files = self.policies.as_ref().map(|p| gpo_files(&p.join(&o.name))).unwrap_or_default();
+                        }
+                    }
+                });
+            });
+        }
 
         egui::SidePanel::right("attrs").resizable(true).default_width(560.0).show(ctx, |ui| {
             if self.obj.is_none() {
@@ -267,6 +339,48 @@ impl App {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.view == View::Gpo {
+                let Some(k) = self.gpo_sel else { ui.label(t(l, K::SelectGpo)); return };
+                let (i, dn) = &db.gpos[k];
+                let o = &db.objs[*i];
+                ui.heading(if dn.is_empty() { o.name.clone() } else { dn.clone() });
+                ui.label(format!("GUID: {}", o.name));
+                ui.label(format!("DN: {}", db.dn(o.dnt)));
+                ui.add_space(8.0);
+                ui.strong(t(l, K::Links));
+                let links = db.gpo_links(&o.name);
+                if links.is_empty() {
+                    ui.label(t(l, K::NotLinked));
+                } else {
+                    egui::Grid::new("gpo_links").striped(true).show(ui, |ui| {
+                        ui.strong(t(l, K::Target));
+                        ui.strong(t(l, K::Status));
+                        ui.strong(t(l, K::Enforced));
+                        ui.strong(t(l, K::Order));
+                        ui.end_row();
+                        for lk in links {
+                            let to = &db.objs[lk.target];
+                            ui.add(egui::Label::new(format!("{} {}", db.icon(lk.target), db.dn(to.dnt))).selectable(true));
+                            ui.label(if lk.enabled { "Enabled" } else { "Disabled" });
+                            ui.label(if lk.enforced { "Yes" } else { "No" });
+                            ui.label(lk.order.to_string());
+                            ui.end_row();
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                ui.strong(t(l, K::Sysvol));
+                if self.policies.is_none() {
+                    ui.label(t(l, K::NoSysvol));
+                } else {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        for (p, sz) in &self.gpo_files {
+                            ui.add(egui::Label::new(format!("{p}   ({})", backup::human(*sz))).selectable(true));
+                        }
+                    });
+                }
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.label(t(l, K::Search));
                 ui.text_edit_singleline(&mut self.search);

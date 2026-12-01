@@ -37,6 +37,8 @@ pub struct Db {
     links: HashMap<i32, Vec<(u32, i32)>>,
     pub gpos: Vec<(usize, String)>, // object index, displayName
     pub gp_links: Vec<GpLink>,
+    member_base: Option<u32>,
+    rev_members: HashMap<i32, Vec<i32>>,
 }
 unsafe impl Send for Db {}
 
@@ -197,9 +199,16 @@ impl Db {
             .collect();
 
         prog(format!("Done: {} objects", objs.len()));
+        let member_base = link_names.iter().find(|(_, n)| n.as_str() == "member").map(|(b, _)| *b);
+        let mut rev_members: HashMap<i32, Vec<i32>> = HashMap::new();
+        if let Some(mb) = member_base {
+            for (g, v) in &links {
+                for (b, t) in v { if *b == mb { rev_members.entry(*t).or_default().push(*g); } }
+            }
+        }
         let mut db = Db { dt, _ese: ese, att_cols, objs, idx, children, tree_kids, roots,
                 class_names, attr_names, attr_syntax, link_names, links,
-                gpos: vec![], gp_links: vec![] };
+                gpos: vec![], gp_links: vec![], member_base, rev_members };
         let mut gpos: Vec<(usize, String)> = gpo_c
             .into_iter()
             .filter(|(i, _)| db.class_of(*i).eq_ignore_ascii_case("groupPolicyContainer"))
@@ -220,6 +229,53 @@ impl Db {
         db.gpos = gpos;
         db.gp_links = gp_links;
         Ok(db)
+    }
+
+    pub fn members(&self, dnt: i32) -> Vec<i32> {
+        self.links.get(&dnt)
+            .map(|v| v.iter().filter(|(b, _)| Some(*b) == self.member_base).map(|(_, t)| *t).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn groups_of(&self, dnt: i32) -> Vec<i32> {
+        self.rev_members.get(&dnt).cloned().unwrap_or_default()
+    }
+
+    /// Attribute values converted to LDAP wire format (for restore).
+    pub fn ldap_attrs(&self, dnt: i32) -> Vec<(String, Vec<Vec<u8>>)> {
+        let mut out = vec![];
+        if !self.dt.seek_i32(dnt) { return out; }
+        for &(id, num, typ, cp) in &self.att_cols {
+            let Some(name) = self.attr_names.get(&num).cloned() else { continue };
+            let syn = self.attr_syntax.get(&num).copied().unwrap_or(0);
+            if num == 0 || matches!(syn, 0x80011 | 0x8000F | 0x80007 | 0x80002) { continue; }
+            let mut vals: Vec<Vec<u8>> = vec![];
+            for b in self.dt.get_all(id) {
+                let v: Option<Vec<u8>> = match typ {
+                    4 | 14 if b.len() == 4 => {
+                        let x = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        match syn {
+                            0x80001 => { let d = self.dn(x); if d.is_empty() { None } else { Some(d.into_bytes()) } }
+                            0x80008 => Some((if x != 0 { "TRUE" } else { "FALSE" }).as_bytes().to_vec()),
+                            _ => Some(x.to_string().into_bytes()),
+                        }
+                    }
+                    5 | 15 if b.len() == 8 => {
+                        let x = i64::from_le_bytes(b[..8].try_into().unwrap());
+                        if syn == 0x8000B {
+                            let s = if x > 10_000_000_000 { x / 10_000_000 } else { x };
+                            chrono::DateTime::from_timestamp(s - 11_644_473_600, 0)
+                                .map(|d| d.format("%Y%m%d%H%M%S.0Z").to_string().into_bytes())
+                        } else { Some(x.to_string().into_bytes()) }
+                    }
+                    10 | 12 => Some(text(&b, cp).into_bytes()),
+                    _ => Some(b),
+                };
+                if let Some(v) = v { vals.push(v); }
+            }
+            if !vals.is_empty() { out.push((name, vals)); }
+        }
+        out
     }
 
     pub fn gpo_links(&self, guid: &str) -> Vec<&GpLink> {

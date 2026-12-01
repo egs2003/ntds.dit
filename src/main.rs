@@ -3,11 +3,13 @@ mod backup;
 mod db;
 mod ese;
 mod i18n;
+mod restore;
 
 use backup::Backup;
 use db::Db;
 use eframe::egui;
 use i18n::{t, Lang, K};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -17,6 +19,8 @@ enum View { Dir, Gpo }
 enum Msg {
     Backups(Result<Vec<Backup>, String>),
     Progress(String),
+    Log(String),
+    RestoreDone,
     Loaded(Result<(Box<Db>, Option<PathBuf>), String>),
 }
 
@@ -42,6 +46,15 @@ struct App {
     gpo_filter: String,
     gpo_files: Vec<(String, u64)>,
     policies: Option<PathBuf>,
+    checked: HashSet<i32>,
+    target_custom: bool,
+    target_dn: String,
+    opt_children: bool,
+    opt_members: bool,
+    password: String,
+    rlog: Vec<String>,
+    confirm: bool,
+    restoring: bool,
 }
 
 impl Default for App {
@@ -69,6 +82,15 @@ impl Default for App {
             gpo_filter: String::new(),
             gpo_files: vec![],
             policies: None,
+            checked: HashSet::new(),
+            target_custom: false,
+            target_dn: String::new(),
+            opt_children: false,
+            opt_members: true,
+            password: String::new(),
+            rlog: vec![],
+            confirm: false,
+            restoring: false,
         }
     }
 }
@@ -180,6 +202,8 @@ impl App {
                     }
                 }
                 Msg::Progress(s) => self.status = s,
+                Msg::Log(s) => self.rlog.push(s),
+                Msg::RestoreDone => self.restoring = false,
                 Msg::Loaded(r) => {
                     self.busy = false;
                     match r {
@@ -248,6 +272,10 @@ impl App {
         ui.label(&self.status);
     }
 
+    fn selection(&self) -> Vec<i32> {
+        if !self.checked.is_empty() { self.checked.iter().copied().collect() } else { self.obj.into_iter().collect() }
+    }
+
     fn explorer_ui(&mut self, ctx: &egui::Context) {
         let l = self.lang;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
@@ -287,6 +315,73 @@ impl App {
         }
         let db: &Db = db;
 
+        // restore panel
+        let nsel = self.selection().len();
+        egui::TopBottomPanel::bottom("restore").show(ctx, |ui| {
+            egui::CollapsingHeader::new(format!("{} ({nsel})", t(l, K::Restore))).default_open(false).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.target_custom, false, t(l, K::TargetOrig));
+                    ui.radio_value(&mut self.target_custom, true, t(l, K::TargetCustom));
+                    if self.target_custom {
+                        ui.add(egui::TextEdit::singleline(&mut self.target_dn).desired_width(420.0));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.opt_children, t(l, K::WithChildren));
+                    ui.checkbox(&mut self.opt_members, t(l, K::WithMembers));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t(l, K::InitialPw));
+                    ui.add(egui::TextEdit::singleline(&mut self.password).password(true));
+                });
+                let can = nsel > 0 && !self.restoring && (!self.target_custom || !self.target_dn.trim().is_empty());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(can, egui::Button::new(t(l, K::RestoreBtn))).clicked() { self.confirm = true; }
+                    if ui.button(t(l, K::ClearSel)).clicked() { self.checked.clear(); }
+                });
+                egui::ScrollArea::vertical().max_height(160.0).stick_to_bottom(true).show(ui, |ui| {
+                    for line in &self.rlog { ui.add(egui::Label::new(line).selectable(true)); }
+                });
+            });
+        });
+        if self.confirm {
+            let mut go = false;
+            let mut close = false;
+            let target = if self.target_custom { self.target_dn.trim().to_string() } else { "original location".to_string() };
+            egui::Window::new(t(l, K::Confirm)).collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.label(format!("{nsel} selected object(s){} -> {target}",
+                        if self.opt_children { " + children" } else { "" }));
+                    ui.label("Missing objects are created in the live AD. Existing objects are skipped.");
+                    ui.horizontal(|ui| {
+                        if ui.button(t(l, K::Yes)).clicked() { go = true; }
+                        if ui.button(t(l, K::No)).clicked() { close = true; }
+                    });
+                });
+            if go {
+                let sel = self.selection();
+                let tgt = if self.target_custom { Some(self.target_dn.trim().to_string()) } else { None };
+                let items = restore::build_plan(db, &sel, tgt.as_deref(), self.opt_children, self.opt_members);
+                let opts = restore::Opts {
+                    password: if self.password.is_empty() { None } else { Some(self.password.clone()) },
+                    sysvol_src: self.policies.clone(),
+                    domain: self.domain.trim().to_string(),
+                };
+                self.restoring = true;
+                self.rlog.clear();
+                self.rlog.push(format!("Planned {} object(s)", items.len()));
+                let tx = self.tx.clone();
+                let c2 = ctx.clone();
+                std::thread::spawn(move || {
+                    restore::execute(items, opts, &|s| { let _ = tx.send(Msg::Log(s)); c2.request_repaint(); });
+                    let _ = tx.send(Msg::RestoreDone);
+                    c2.request_repaint();
+                });
+                close = true;
+            }
+            if close { self.confirm = false; }
+        }
+
         if self.view == View::Dir {
             egui::SidePanel::left("tree").resizable(true).default_width(320.0).show(ctx, |ui| {
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
@@ -307,11 +402,17 @@ impl App {
                         let o = &db.objs[*i];
                         let name = if dn.is_empty() { o.name.clone() } else { dn.clone() };
                         if !f.is_empty() && !name.to_lowercase().contains(&f) && !o.name.to_lowercase().contains(&f) { continue; }
-                        if ui.selectable_label(self.gpo_sel == Some(k), format!("📜 {name}")).clicked() {
-                            self.gpo_sel = Some(k);
-                            self.obj = Some(o.dnt);
-                            self.gpo_files = self.policies.as_ref().map(|p| gpo_files(&p.join(&o.name))).unwrap_or_default();
-                        }
+                        ui.horizontal(|ui| {
+                            let mut c = self.checked.contains(&o.dnt);
+                            if ui.checkbox(&mut c, "").changed() {
+                                if c { self.checked.insert(o.dnt); } else { self.checked.remove(&o.dnt); }
+                            }
+                            if ui.selectable_label(self.gpo_sel == Some(k), format!("📜 {name}")).clicked() {
+                                self.gpo_sel = Some(k);
+                                self.obj = Some(o.dnt);
+                                self.gpo_files = self.policies.as_ref().map(|p| gpo_files(&p.join(&o.name))).unwrap_or_default();
+                            }
+                        });
                     }
                 });
             });
@@ -394,9 +495,15 @@ impl App {
                     let o = &db.objs[i];
                     let mut txt = format!("{} {}   [{}]", db.icon(i), db.label(i), db.class_of(i));
                     if let Some(p) = db.partition(i) { txt.push_str(&format!("   [{p}]")); }
-                    let r = ui.selectable_label(self.obj == Some(o.dnt), txt);
-                    if r.clicked() { self.obj = Some(o.dnt); }
-                    if r.double_clicked() { self.cont = Some(o.dnt); self.search.clear(); }
+                    ui.horizontal(|ui| {
+                        let mut c = self.checked.contains(&o.dnt);
+                        if ui.checkbox(&mut c, "").changed() {
+                            if c { self.checked.insert(o.dnt); } else { self.checked.remove(&o.dnt); }
+                        }
+                        let r = ui.selectable_label(self.obj == Some(o.dnt), txt);
+                        if r.clicked() { self.obj = Some(o.dnt); }
+                        if r.double_clicked() { self.cont = Some(o.dnt); self.search.clear(); }
+                    });
                 }
             });
         });

@@ -18,6 +18,12 @@ pub enum K {
     Extracted,
     Searching,
     Error,
+    Close,
+    Search,
+    Attribute,
+    Value,
+    Objects,
+    SelectObj,
 }
 
 pub fn t(_l: Lang, k: K) -> &'static str {
@@ -32,5 +38,11 @@ pub fn t(_l: Lang, k: K) -> &'static str {
         K::Extracted => "Extracted to",
         K::Searching => "Searching...",
         K::Error => "Error",
+        K::Close => "Close backup",
+        K::Search => "Search (name / class)",
+        K::Attribute => "Attribute",
+        K::Value => "Value",
+        K::Objects => "Objects",
+        K::SelectObj => "Select an object to see its attributes.",
     }
 }

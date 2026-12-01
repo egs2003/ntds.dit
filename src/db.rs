@@ -1,0 +1,267 @@
+//! In-memory model of an NTDS.dit: object tree, schema names, links, attributes.
+use crate::ese::{le, text, Col, Ese, Table};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub struct Obj {
+    pub dnt: i32,
+    pub pdnt: i32,
+    pub name: String,
+    pub rdn: u32,
+    pub classes: Vec<u32>,
+    pub deleted: bool,
+}
+
+pub struct Db {
+    dt: Table, // must drop before _ese
+    _ese: Ese,
+    att_cols: Vec<(u32, u32, u32, u32)>, // id, number, type, codepage
+    pub objs: Vec<Obj>,
+    pub idx: HashMap<i32, usize>,
+    pub children: HashMap<i32, Vec<usize>>,
+    pub tree_kids: HashMap<i32, Vec<usize>>,
+    pub roots: Vec<usize>,
+    class_names: HashMap<u32, String>,
+    attr_names: HashMap<u32, String>,
+    attr_syntax: HashMap<u32, u32>,
+    link_names: HashMap<u32, String>,
+    links: HashMap<i32, Vec<(u32, i32)>>,
+}
+unsafe impl Send for Db {}
+
+fn parse_col(name: &str) -> Option<u32> {
+    name.strip_prefix("ATT")?.get(1..)?.parse().ok()
+}
+
+pub fn rdn_prefix(t: u32) -> &'static str {
+    match t { 3 => "CN", 11 => "OU", 1376281 => "DC", 10 => "O", 6 => "C", 7 => "L", 8 => "ST", _ => "RDN" }
+}
+
+fn fmt_time(secs: i64) -> String {
+    let s = if secs > 10_000_000_000 { secs / 10_000_000 } else { secs };
+    chrono::DateTime::from_timestamp(s - 11_644_473_600, 0)
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_default()
+}
+
+fn hex(b: &[u8]) -> String {
+    let n = b.len().min(48);
+    let mut s: String = b[..n].iter().map(|x| format!("{x:02x}")).collect();
+    if b.len() > n { s.push_str(&format!("... ({} bytes)", b.len())); }
+    s
+}
+
+fn sid(b: &[u8]) -> String {
+    if b.len() < 8 { return hex(b); }
+    let n = b[1] as usize;
+    let auth = b[2..8].iter().fold(0u64, |a, x| (a << 8) | *x as u64);
+    let mut s = format!("S-{}-{}", b[0], auth);
+    for i in 0..n {
+        let o = 8 + i * 4;
+        if o + 4 > b.len() { break; }
+        let c = [b[o], b[o + 1], b[o + 2], b[o + 3]];
+        // NTDS stores the last sub-authority (RID) big-endian
+        let v = if i + 1 == n && n > 1 { u32::from_be_bytes(c) } else { u32::from_le_bytes(c) };
+        s.push_str(&format!("-{v}"));
+    }
+    s
+}
+
+fn guid(b: &[u8]) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}",
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+        b[8], b[9],
+        b[10..16].iter().map(|x| format!("{x:02x}")).collect::<String>()
+    )
+}
+
+impl Db {
+    pub fn load(dit: &Path, work: &Path, prog: &dyn Fn(String)) -> Result<Db, String> {
+        prog("Opening database...".into());
+        let ese = Ese::open(dit, work)?;
+        let dt = Table::open(&ese, "datatable")?;
+        let cols = dt.columns()?;
+        let find = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.id);
+        let mut by_num: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+        let mut att_cols = vec![];
+        for c in &cols {
+            if let Some(n) = parse_col(&c.name) {
+                by_num.insert(n, (c.id, c.typ, c.cp));
+                att_cols.push((c.id, n, c.typ, c.cp));
+            }
+        }
+        let dnt_c = find("DNT_col").ok_or("DNT_col not found - not an NTDS database?")?;
+        let pdnt_c = find("PDNT_col").ok_or("PDNT_col not found")?;
+        let rdn_c = find("RDNtyp_col");
+        let id_of = |n: u32| by_num.get(&n).map(|t| t.0);
+        let name_c = by_num.get(&589825).copied();
+        let u = |c: Option<u32>| c.and_then(|c| dt.get(c, 1)).map(|b| le(&b));
+        let s = |n: u32| {
+            by_num.get(&n).and_then(|&(id, _, cp)| dt.get(id, 1).map(|b| text(&b, cp)))
+        };
+
+        let mut objs: Vec<Obj> = vec![];
+        let mut class_names = HashMap::new();
+        let mut attr_names = HashMap::new();
+        let mut attr_syntax = HashMap::new();
+        let mut link_names = HashMap::new();
+
+        let mut ok = dt.first();
+        while ok {
+            let dnt = u(Some(dnt_c)).unwrap_or(0) as i32;
+            let pdnt = u(Some(pdnt_c)).unwrap_or(0) as i32;
+            let name = name_c.and_then(|(id, _, cp)| dt.get(id, 1).map(|b| text(&b, cp))).unwrap_or_default();
+            let rdn = u(rdn_c).unwrap_or(0);
+            let classes: Vec<u32> = id_of(0)
+                .map(|id| dt.get_all(id).iter().map(|b| le(b)).collect())
+                .unwrap_or_default();
+            let deleted = u(id_of(131120)).map(|v| v != 0).unwrap_or(false);
+
+            if classes.contains(&196613) {
+                // attributeSchema
+                let col = u(id_of(591540)).or(u(id_of(131102)));
+                if let (Some(col), Some(n)) = (col, s(131532)) {
+                    attr_names.insert(col, n.clone());
+                    if let Some(sy) = u(id_of(131104)) { attr_syntax.insert(col, sy); }
+                    if let Some(l) = u(id_of(131122)) {
+                        if l > 0 && l % 2 == 0 { link_names.insert(l / 2, n); }
+                    }
+                }
+            } else if classes.contains(&196621) {
+                // classSchema
+                if let (Some(g), Some(n)) = (u(id_of(131094)), s(131532)) { class_names.insert(g, n); }
+            }
+            objs.push(Obj { dnt, pdnt, name, rdn, classes, deleted });
+            if objs.len() % 5000 == 0 { prog(format!("Reading objects... {}", objs.len())); }
+            ok = dt.next();
+        }
+
+        // link table (group members etc.)
+        prog("Reading links...".into());
+        let mut links: HashMap<i32, Vec<(u32, i32)>> = HashMap::new();
+        if let Ok(lt) = Table::open(&ese, "link_table") {
+            if let Ok(lc) = lt.columns() {
+                let f = |n: &str| lc.iter().find(|c| c.name == n).map(|c| c.id);
+                if let (Some(a), Some(b), Some(base)) = (f("link_DNT"), f("backlink_DNT"), f("link_base")) {
+                    let mut ok = lt.first();
+                    while ok {
+                        let g = |c: u32| lt.get(c, 1).map(|x| le(&x));
+                        if let (Some(s), Some(t), Some(bs)) = (g(a), g(b), g(base)) {
+                            links.entry(s as i32).or_default().push((bs, t as i32));
+                        }
+                        ok = lt.next();
+                    }
+                }
+            }
+        }
+
+        prog("Building tree...".into());
+        let idx: HashMap<i32, usize> = objs.iter().enumerate().map(|(i, o)| (o.dnt, i)).collect();
+        let mut children: HashMap<i32, Vec<usize>> = HashMap::new();
+        let mut roots = vec![];
+        for (i, o) in objs.iter().enumerate() {
+            if o.dnt <= 2 || o.rdn == 0 || o.name.is_empty() { continue; }
+            let parent_ok = o.pdnt > 2 && idx.get(&o.pdnt).map_or(false, |&p| objs[p].rdn != 0);
+            if parent_ok { children.entry(o.pdnt).or_default().push(i); } else { roots.push(i); }
+        }
+        let key = |i: &usize| objs[*i].name.to_lowercase();
+        roots.sort_by_key(key);
+        for v in children.values_mut() { v.sort_by_key(|i| objs[*i].name.to_lowercase()); }
+        let tree_kids: HashMap<i32, Vec<usize>> = children
+            .iter()
+            .map(|(k, v)| (*k, v.iter().copied().filter(|&c| children.contains_key(&objs[c].dnt)).collect()))
+            .collect();
+
+        prog(format!("Done: {} objects", objs.len()));
+        Ok(Db { dt, _ese: ese, att_cols, objs, idx, children, tree_kids, roots,
+                class_names, attr_names, attr_syntax, link_names, links })
+    }
+
+    pub fn dn(&self, dnt: i32) -> String {
+        let mut parts = vec![];
+        let mut cur = dnt;
+        for _ in 0..64 {
+            let Some(&i) = self.idx.get(&cur) else { break };
+            let o = &self.objs[i];
+            if o.rdn == 0 || o.name.is_empty() { break; }
+            parts.push(format!("{}={}", rdn_prefix(o.rdn), o.name));
+            cur = o.pdnt;
+        }
+        parts.join(",")
+    }
+
+    pub fn label(&self, i: usize) -> String {
+        let o = &self.objs[i];
+        format!("{}={}{}", rdn_prefix(o.rdn), o.name, if o.deleted { " (deleted)" } else { "" })
+    }
+
+    pub fn class_of(&self, i: usize) -> String {
+        let c = &self.objs[i].classes;
+        let pick = if c.first() == Some(&65536) { c.last() } else { c.first() };
+        pick.map(|v| self.oid_name(*v)).unwrap_or_default()
+    }
+
+    fn oid_name(&self, v: u32) -> String {
+        self.class_names.get(&v).or_else(|| self.attr_names.get(&v)).cloned().unwrap_or_else(|| v.to_string())
+    }
+
+    fn fmt(&self, num: u32, name: &str, typ: u32, cp: u32, b: &[u8]) -> String {
+        let syn = self.attr_syntax.get(&num).copied().unwrap_or(0);
+        match typ {
+            4 | 14 if b.len() == 4 => {
+                let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if num == 0 { return self.oid_name(v as u32); }
+                match syn {
+                    0x80001 => {
+                        let d = self.dn(v);
+                        if d.is_empty() { format!("<DNT {v}>") } else { d }
+                    }
+                    0x80002 => self.oid_name(v as u32),
+                    0x80008 => (if v != 0 { "TRUE" } else { "FALSE" }).into(),
+                    _ => v.to_string(),
+                }
+            }
+            5 | 15 if b.len() == 8 => {
+                let v = i64::from_le_bytes(b.try_into().unwrap());
+                if syn == 0x8000B { fmt_time(v) }
+                else if v > 100_000_000_000_000_000 && v < 250_000_000_000_000_000 {
+                    format!("{v}  ({})", fmt_time(v))
+                } else { v.to_string() }
+            }
+            10 | 12 => text(b, cp),
+            _ => {
+                if syn == 0x80011 || name == "objectSid" { sid(b) }
+                else if b.len() == 16 && name.to_lowercase().ends_with("guid") { guid(b) }
+                else { hex(b) }
+            }
+        }
+    }
+
+    /// All attributes (datatable columns + link table) of one object.
+    pub fn attributes(&mut self, dnt: i32) -> Vec<(String, String)> {
+        let mut out = vec![("distinguishedName".to_string(), self.dn(dnt))];
+        if self.dt.seek_i32(dnt) {
+            for &(id, num, typ, cp) in &self.att_cols {
+                let name = self.attr_names.get(&num).cloned().unwrap_or_else(|| format!("(unknown {num})"));
+                for v in self.dt.get_all(id) {
+                    out.push((name.clone(), self.fmt(num, &name, typ, cp, &v)));
+                }
+            }
+        }
+        if let Some(l) = self.links.get(&dnt) {
+            for (base, t) in l {
+                let name = self.link_names.get(base).cloned().unwrap_or_else(|| format!("(link {base})"));
+                let d = self.dn(*t);
+                out.push((name, if d.is_empty() { format!("<DNT {t}>") } else { d }));
+            }
+        }
+        out.sort_by_key(|(n, _)| n.to_lowercase());
+        out
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Col) {}

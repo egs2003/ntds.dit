@@ -10,6 +10,7 @@ pub struct Obj {
     pub rdn: u32,
     pub classes: Vec<u32>,
     pub deleted: bool,
+    pub nc: i32,
 }
 
 pub struct Db {
@@ -96,6 +97,7 @@ impl Db {
         let dnt_c = find("DNT_col").ok_or("DNT_col not found - not an NTDS database?")?;
         let pdnt_c = find("PDNT_col").ok_or("PDNT_col not found")?;
         let rdn_c = find("RDNtyp_col");
+        let nc_c = find("NCDNT_col");
         let id_of = |n: u32| by_num.get(&n).map(|t| t.0);
         let name_c = by_num.get(&589825).copied();
         let u = |c: Option<u32>| c.and_then(|c| dt.get(c, 1)).map(|b| le(&b));
@@ -115,6 +117,7 @@ impl Db {
             let pdnt = u(Some(pdnt_c)).unwrap_or(0) as i32;
             let name = name_c.and_then(|(id, _, cp)| dt.get(id, 1).map(|b| text(&b, cp))).unwrap_or_default();
             let rdn = u(rdn_c).unwrap_or(0);
+            let nc = u(nc_c).map(|v| v as i32).unwrap_or(-1);
             let classes: Vec<u32> = id_of(0)
                 .map(|id| dt.get_all(id).iter().map(|b| le(b)).collect())
                 .unwrap_or_default();
@@ -134,7 +137,7 @@ impl Db {
                 // classSchema
                 if let (Some(g), Some(n)) = (u(id_of(131094)), s(131532)) { class_names.insert(g, n); }
             }
-            objs.push(Obj { dnt, pdnt, name, rdn, classes, deleted });
+            objs.push(Obj { dnt, pdnt, name, rdn, classes, deleted, nc });
             if objs.len() % 5000 == 0 { prog(format!("Reading objects... {}", objs.len())); }
             ok = dt.next();
         }
@@ -191,6 +194,45 @@ impl Db {
             cur = o.pdnt;
         }
         parts.join(",")
+    }
+
+    pub fn is_nc_head(&self, i: usize) -> bool {
+        let o = &self.objs[i];
+        o.nc == o.dnt && !o.classes.is_empty()
+    }
+
+    /// Kind of partition if object `i` is a naming context head.
+    pub fn partition(&self, i: usize) -> Option<&'static str> {
+        if !self.is_nc_head(i) { return None; }
+        let o = &self.objs[i];
+        let n = o.name.to_lowercase();
+        Some(match n.as_str() {
+            "configuration" => "Configuration partition",
+            "schema" => "Schema partition",
+            "domaindnszones" => "Domain DNS Zones partition",
+            "forestdnszones" => "Forest DNS Zones partition",
+            _ if self.class_of(i).eq_ignore_ascii_case("domainDNS") => "Domain partition",
+            _ => "Application partition",
+        })
+    }
+
+    pub fn icon(&self, i: usize) -> &'static str {
+        match self.class_of(i).to_lowercase().as_str() {
+            "organizationalunit" => "📁",
+            "container" => "📂",
+            "domaindns" | "dnszone" => "🌐",
+            "user" | "inetorgperson" => "👤",
+            "group" => "👥",
+            "computer" => "💻",
+            "grouppolicycontainer" => "📜",
+            "server" | "ntdsdsa" => "🖥",
+            "printqueue" => "🖨",
+            "site" | "subnet" | "sitelink" | "nTDSConnection" => "🔗",
+            "dnsnode" => "🔗",
+            "classschema" | "attributeschema" => "⚙",
+            "contact" => "📇",
+            _ => "📄",
+        }
     }
 
     pub fn label(&self, i: usize) -> String {

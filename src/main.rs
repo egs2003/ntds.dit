@@ -88,7 +88,7 @@ fn tree(ui: &mut egui::Ui, db: &Db, i: usize, sel: &mut Option<i32>) {
     let mut parts = vec![db.label(i)];
     while db.objs[cur].rdn == 1376281 {
         match db.children.get(&db.objs[cur].dnt) {
-            Some(c) if c.len() == 1 && db.objs[c[0]].rdn == 1376281 => {
+            Some(c) if c.len() == 1 && db.objs[c[0]].rdn == 1376281 && !db.is_nc_head(c[0]) => {
                 cur = c[0];
                 parts.push(db.label(cur));
             }
@@ -97,7 +97,14 @@ fn tree(ui: &mut egui::Ui, db: &Db, i: usize, sel: &mut Option<i32>) {
     }
     parts.reverse();
     let o = &db.objs[cur];
-    let label = parts.join(",");
+    let part = db.partition(cur);
+    let mut label = format!("{} {}", db.icon(cur), parts.join(","));
+    if let Some(p) = part { label.push_str(&format!("   [{p}]")); }
+    let label = if part.is_some() {
+        egui::RichText::new(label).strong().color(egui::Color32::from_rgb(0, 80, 160))
+    } else {
+        egui::RichText::new(label)
+    };
     let kids = db.tree_kids.get(&o.dnt).filter(|k| !k.is_empty());
     match kids {
         None => {
@@ -269,7 +276,8 @@ impl App {
                 for k in range {
                     let i = self.list[k];
                     let o = &db.objs[i];
-                    let txt = format!("{}   [{}]", db.label(i), db.class_of(i));
+                    let mut txt = format!("{} {}   [{}]", db.icon(i), db.label(i), db.class_of(i));
+                    if let Some(p) = db.partition(i) { txt.push_str(&format!("   [{p}]")); }
                     let r = ui.selectable_label(self.obj == Some(o.dnt), txt);
                     if r.clicked() { self.obj = Some(o.dnt); }
                     if r.double_clicked() { self.cont = Some(o.dnt); self.search.clear(); }

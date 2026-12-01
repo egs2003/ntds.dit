@@ -79,7 +79,7 @@ pub struct Col { pub id: u32, pub name: String, pub typ: u32, pub cp: u32 }
 fn param(inst: &mut usize, id: u32, n: usize, s: Option<&str>) -> Result<(), String> {
     let ws = s.map(w);
     let p = ws.as_ref().map_or(null(), |v| v.as_ptr());
-    chk(unsafe { JetSetSystemParameterW(inst as *mut usize, 0, id, n, p) }, "JetSetSystemParameter")
+    chk(unsafe { JetSetSystemParameterW(inst as *mut usize, 0, id, n, p) }, &format!("JetSetSystemParameter(param {id})"))
 }
 
 impl Ese {
@@ -89,7 +89,7 @@ impl Ese {
         // page size is a process-wide setting: must be set before any instance exists
         let psize = page_size(dit).unwrap_or(8192);
         let rc = unsafe { JetSetSystemParameterW(null_mut(), 0, 64, psize as usize, null()) };
-        if rc < 0 && rc != -1030 { chk(rc, "JetSetSystemParameter(page size)")?; }
+        if rc < 0 && rc != -1030 { chk(rc, &format!("JetSetSystemParameter(page size {psize})"))?; }
         let mut inst = 0usize;
         chk(unsafe { JetCreateInstanceW(&mut inst, w("adexplorer").as_ptr()) }, "JetCreateInstance")?;
         let r = (|| -> Result<Ese, String> {
@@ -99,11 +99,11 @@ impl Ese {
             param(&mut inst, 3, 0, Some("edb"))?; // base name
             param(&mut inst, 17, 1, None)?; // circular log
             param(&mut inst, 34, 0, Some("off"))?; // recovery off
-            chk(unsafe { JetInit(&mut inst) }, "JetInit")?;
+            chk(unsafe { JetInit(&mut inst) }, &format!("JetInit (page size {psize})"))?;
             let mut ses = 0usize;
             chk(unsafe { JetBeginSessionW(inst, &mut ses, null(), null()) }, "JetBeginSession")?;
             let f = w(&dit.to_string_lossy());
-            chk(unsafe { JetAttachDatabaseW(ses, f.as_ptr(), 1) }, "JetAttachDatabase")?;
+            chk(unsafe { JetAttachDatabaseW(ses, f.as_ptr(), 1) }, &format!("JetAttachDatabase (page size {psize})"))?;
             let mut dbid = 0u32;
             chk(unsafe { JetOpenDatabaseW(ses, f.as_ptr(), null(), &mut dbid, 1) }, "JetOpenDatabase")?;
             Ok(Ese { inst, ses, dbid })

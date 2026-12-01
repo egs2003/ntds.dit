@@ -73,10 +73,13 @@ impl eframe::App for App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(t(l, K::Domain));
-                ui.text_edit_singleline(&mut self.domain);
-                if ui.add_enabled(!self.busy && !self.domain.trim().is_empty(),
-                    egui::Button::new(t(l, K::FindBackups))).clicked()
-                {
+                let resp = ui.text_edit_singleline(&mut self.domain);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let can = !self.busy && !self.domain.trim().is_empty();
+                let clicked = ui
+                    .add_enabled(can, egui::Button::new(t(l, K::FindBackups)))
+                    .clicked();
+                if can && (clicked || enter) {
                     let (tx, rx) = channel();
                     self.rx = Some(rx);
                     self.busy = true;

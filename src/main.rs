@@ -83,8 +83,21 @@ fn open_backup(b: &Backup, tx: &Sender<Msg>, ctx: &egui::Context) -> Result<Box<
 }
 
 fn tree(ui: &mut egui::Ui, db: &Db, i: usize, sel: &mut Option<i32>) {
-    let o = &db.objs[i];
-    let label = db.label(i);
+    // merge chains of DC= levels that have no siblings into one node
+    let mut cur = i;
+    let mut parts = vec![db.label(i)];
+    while db.objs[cur].rdn == 1376281 {
+        match db.children.get(&db.objs[cur].dnt) {
+            Some(c) if c.len() == 1 && db.objs[c[0]].rdn == 1376281 => {
+                cur = c[0];
+                parts.push(db.label(cur));
+            }
+            _ => break,
+        }
+    }
+    parts.reverse();
+    let o = &db.objs[cur];
+    let label = parts.join(",");
     let kids = db.tree_kids.get(&o.dnt).filter(|k| !k.is_empty());
     match kids {
         None => {

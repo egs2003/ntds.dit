@@ -186,6 +186,10 @@ fn tree(ui: &mut egui::Ui, db: &Db, i: usize, sel: &mut Option<i32>) {
     }
 }
 
+fn selection(checked: &HashSet<i32>, obj: Option<i32>) -> Vec<i32> {
+    if !checked.is_empty() { checked.iter().copied().collect() } else { obj.into_iter().collect() }
+}
+
 impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
@@ -272,10 +276,6 @@ impl App {
         ui.label(&self.status);
     }
 
-    fn selection(&self) -> Vec<i32> {
-        if !self.checked.is_empty() { self.checked.iter().copied().collect() } else { self.obj.into_iter().collect() }
-    }
-
     fn explorer_ui(&mut self, ctx: &egui::Context) {
         let l = self.lang;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
@@ -316,7 +316,7 @@ impl App {
         let db: &Db = db;
 
         // restore panel
-        let nsel = self.selection().len();
+        let nsel = selection(&self.checked, self.obj).len();
         egui::TopBottomPanel::bottom("restore").show(ctx, |ui| {
             egui::CollapsingHeader::new(format!("{} ({nsel})", t(l, K::Restore))).default_open(false).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -359,7 +359,7 @@ impl App {
                     });
                 });
             if go {
-                let sel = self.selection();
+                let sel = selection(&self.checked, self.obj);
                 let tgt = if self.target_custom { Some(self.target_dn.trim().to_string()) } else { None };
                 let items = restore::build_plan(db, &sel, tgt.as_deref(), self.opt_children, self.opt_members);
                 let opts = restore::Opts {

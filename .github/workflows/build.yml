@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   windows:
     runs-on: windows-latest
@@ -14,3 +16,12 @@ jobs:
         with:
           name: adbackup-explorer
           path: target/release/adbackup-explorer.exe
+      - name: Publish release "latest"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag -y || true
+          gh release create latest target/release/adbackup-explorer.exe \
+            --title "Latest build" \
+            --notes "Automatic build of commit ${GITHUB_SHA::7}"

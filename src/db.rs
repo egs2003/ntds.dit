@@ -120,7 +120,7 @@ impl Db {
                 .unwrap_or_default();
             let deleted = u(id_of(131120)).map(|v| v != 0).unwrap_or(false);
 
-            if classes.contains(&196613) {
+            if classes.contains(&196622) {
                 // attributeSchema
                 let col = u(id_of(591540)).or(u(id_of(131102)));
                 if let (Some(col), Some(n)) = (col, s(131532)) {

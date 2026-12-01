@@ -225,7 +225,7 @@ impl App {
             });
         });
 
-        egui::TopBottomPanel::bottom("attrs").resizable(true).default_height(300.0).show(ctx, |ui| {
+        egui::SidePanel::right("attrs").resizable(true).default_width(560.0).show(ctx, |ui| {
             if self.obj.is_none() {
                 ui.label(t(l, K::SelectObj));
                 return;

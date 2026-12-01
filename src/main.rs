@@ -255,8 +255,10 @@ impl App {
                     ui.strong(t(l, K::Attribute));
                     ui.strong(t(l, K::Value));
                     ui.end_row();
+                    let mut prev = "";
                     for (n, v) in &self.attrs {
-                        ui.add(egui::Label::new(n).selectable(true));
+                        if n.as_str() == prev { ui.label(""); } else { ui.add(egui::Label::new(n).selectable(true)); }
+                        prev = n.as_str();
                         ui.add(egui::Label::new(v).selectable(true));
                         ui.end_row();
                     }

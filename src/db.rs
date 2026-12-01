@@ -287,6 +287,7 @@ impl Db {
         let mut out = vec![("distinguishedName".to_string(), self.dn(dnt))];
         if self.dt.seek_i32(dnt) {
             for &(id, num, typ, cp) in &self.att_cols {
+                if num == 49 { continue; } // distinguishedName: shown computed instead
                 let name = self.attr_names.get(&num).cloned().unwrap_or_else(|| format!("(unknown {num})"));
                 for v in self.dt.get_all(id) {
                     out.push((name.clone(), self.fmt(num, &name, typ, cp, &v)));

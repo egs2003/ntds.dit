@@ -61,6 +61,17 @@ pub fn text(b: &[u8], cp: u32) -> String {
     if cp == 1200 { utf16(b) } else { String::from_utf8_lossy(b).into_owned() }
 }
 
+/// Page size from the ESE file header (offset 236).
+fn page_size(p: &Path) -> Option<u32> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    f.seek(SeekFrom::Start(236)).ok()?;
+    let mut b = [0u8; 4];
+    f.read_exact(&mut b).ok()?;
+    let v = u32::from_le_bytes(b);
+    if v.is_power_of_two() && (2048..=32768).contains(&v) { Some(v) } else { None }
+}
+
 pub struct Ese { inst: usize, ses: usize, dbid: u32 }
 pub struct Table { ses: usize, tid: usize }
 pub struct Col { pub id: u32, pub name: String, pub typ: u32, pub cp: u32 }
@@ -76,7 +87,8 @@ impl Ese {
         let mut wd = work.to_string_lossy().to_string();
         if !wd.ends_with('\\') { wd.push('\\'); }
         // page size is a process-wide setting: must be set before any instance exists
-        let rc = unsafe { JetSetSystemParameterW(null_mut(), 0, 64, 8192, null()) };
+        let psize = page_size(dit).unwrap_or(8192);
+        let rc = unsafe { JetSetSystemParameterW(null_mut(), 0, 64, psize as usize, null()) };
         if rc < 0 && rc != -1030 { chk(rc, "JetSetSystemParameter(page size)")?; }
         let mut inst = 0usize;
         chk(unsafe { JetCreateInstanceW(&mut inst, w("adexplorer").as_ptr()) }, "JetCreateInstance")?;

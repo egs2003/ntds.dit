@@ -1,7 +1,7 @@
 //! Thin wrapper over the Windows built-in ESE engine (esent.dll).
 use std::ffi::c_void;
 use std::path::Path;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
 #[repr(C)]
 struct RetInfo { cb: u32, ib: u32, itag: u32, next: u32 }
@@ -32,6 +32,7 @@ fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 
 fn hint(rc: i32) -> &'static str {
     match rc {
+        -1030 => "(engine already initialized)",
         -550 => "(database not cleanly shut down)",
         -1811 => "(file not found)",
         -1032 => "(access denied)",
@@ -74,6 +75,9 @@ impl Ese {
     pub fn open(dit: &Path, work: &Path) -> Result<Ese, String> {
         let mut wd = work.to_string_lossy().to_string();
         if !wd.ends_with('\\') { wd.push('\\'); }
+        // page size is a process-wide setting: must be set before any instance exists
+        let rc = unsafe { JetSetSystemParameterW(null_mut(), 0, 64, 8192, null()) };
+        if rc < 0 && rc != -1030 { chk(rc, "JetSetSystemParameter(page size)")?; }
         let mut inst = 0usize;
         chk(unsafe { JetCreateInstanceW(&mut inst, w("adexplorer").as_ptr()) }, "JetCreateInstance")?;
         let r = (|| -> Result<Ese, String> {
@@ -83,7 +87,6 @@ impl Ese {
             param(&mut inst, 3, 0, Some("edb"))?; // base name
             param(&mut inst, 17, 1, None)?; // circular log
             param(&mut inst, 34, 0, Some("off"))?; // recovery off
-            param(&mut inst, 64, 8192, None)?; // page size used by NTDS
             chk(unsafe { JetInit(&mut inst) }, "JetInit")?;
             let mut ses = 0usize;
             chk(unsafe { JetBeginSessionW(inst, &mut ses, null(), null()) }, "JetBeginSession")?;

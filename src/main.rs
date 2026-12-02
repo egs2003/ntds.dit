@@ -455,7 +455,7 @@ impl App {
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("{} objects   |   {} selected", db.objs.len(), nsel));
+                ui.label(format!("{} objects   |   {} partitions   |   {} selected", db.objs.len(), db.roots.len(), nsel));
                 if let Some(d) = self.obj { ui.separator(); ui.label(db.dn(d)); }
             });
         });

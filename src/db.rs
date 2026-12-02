@@ -245,6 +245,13 @@ impl Db {
                 }
             }
         }
+        // classes that only occur at the root of a partition
+        let cls_ids: Vec<u32> = class_names.iter()
+            .filter(|(_, n)| ["domaindns", "configuration", "dmd"].contains(&n.to_lowercase().as_str()))
+            .map(|(k, _)| *k).collect();
+        for o in &objs {
+            if valid(o.dnt) && o.classes.iter().any(|c| cls_ids.contains(c)) { heads.insert(o.dnt); }
+        }
         if heads.is_empty() {
             heads = objs.iter().filter(|o| valid(o.dnt) && o.nc == o.dnt).map(|o| o.dnt).collect();
         }

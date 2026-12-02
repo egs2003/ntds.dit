@@ -69,6 +69,8 @@ struct App {
     list_key: Option<(Option<i32>, String)>,
     attrs: Vec<(String, String)>,
     desc: HashMap<i32, String>,
+    attr_frac: f32,
+    tree_frac: f32,
     gpo_sel: Option<usize>,
     gpo_filter: String,
     gpo_files: Vec<(String, u64)>,
@@ -101,6 +103,8 @@ impl Default for App {
             list_key: None,
             attrs: vec![],
             desc: HashMap::new(),
+            attr_frac: 0.38,
+            tree_frac: 0.22,
             gpo_sel: None,
             gpo_filter: String::new(),
             gpo_files: vec![],
@@ -214,6 +218,17 @@ fn handle_select(sel: &mut HashSet<i32>, anchor: &mut Option<usize>, order: &[i3
         sel.clear();
         sel.insert(d);
         *anchor = Some(k);
+    }
+}
+
+fn draw_check(p: &egui::Painter, rect: Rect, on: bool) {
+    let b = Rect::from_min_size(pos2(rect.min.x + 5.0, rect.center().y - 6.5), vec2(13.0, 13.0));
+    p.rect_filled(b, 0.0, Color32::WHITE);
+    p.rect_stroke(b, 0.0, Stroke::new(1.0, Color32::from_rgb(0x33, 0x33, 0x33)));
+    if on {
+        let s = Stroke::new(2.0, Color32::from_rgb(0x00, 0x78, 0xD7));
+        p.line_segment([pos2(b.min.x + 3.0, b.center().y), pos2(b.min.x + 5.5, b.max.y - 3.0)], s);
+        p.line_segment([pos2(b.min.x + 5.5, b.max.y - 3.0), pos2(b.max.x - 2.5, b.min.y + 3.0)], s);
     }
 }
 
@@ -446,9 +461,12 @@ impl App {
         });
 
         let font = egui::TextStyle::Body.resolve(&ctx.style());
+        let sw = ctx.screen_rect().width().max(400.0);
+        let bucket = (sw / 16.0) as i32;
 
         if self.view == View::Dir {
-            egui::SidePanel::left("tree").resizable(true).default_width(320.0).frame(pane_frame()).show(ctx, |ui| {
+            let tr = egui::SidePanel::left(egui::Id::new(("tree", bucket))).resizable(true)
+                .default_width(self.tree_frac * sw).width_range(sw * 0.1..=sw * 0.6).frame(pane_frame()).show(ctx, |ui| {
                 let rows = flatten(db, &self.expanded);
                 egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, 20.0, rows.len(), |ui, range| {
                     for k in range {
@@ -472,7 +490,6 @@ impl App {
                             } else {
                                 self.cont = Some(o.dnt);
                                 self.obj = Some(o.dnt);
-                                self.sel.clear();
                                 self.search.clear();
                             }
                         }
@@ -482,8 +499,10 @@ impl App {
                     }
                 });
             });
+            self.tree_frac = (tr.response.rect.width() / sw).clamp(0.1, 0.6);
         } else {
-            egui::SidePanel::left("gpos").resizable(true).default_width(360.0).frame(pane_frame()).show(ctx, |ui| {
+            let tr = egui::SidePanel::left(egui::Id::new(("gpos", bucket))).resizable(true)
+                .default_width(self.tree_frac * sw).width_range(sw * 0.1..=sw * 0.6).frame(pane_frame()).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(t(l, K::Search));
                     ui.text_edit_singleline(&mut self.gpo_filter);
@@ -493,35 +512,42 @@ impl App {
                     let (i, dn) = &db.gpos[k];
                     f.is_empty() || dn.to_lowercase().contains(&f) || db.objs[*i].name.to_lowercase().contains(&f)
                 }).collect();
-                let order: Vec<i32> = vis.iter().map(|&k| db.objs[db.gpos[k].0].dnt).collect();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, vis.len(), |ui, range| {
                     for vk in range {
                         let k = vis[vk];
                         let (i, dn) = &db.gpos[k];
                         let o = &db.objs[*i];
                         let name = if dn.is_empty() { o.name.clone() } else { dn.clone() };
-                        let (rect, resp, p) = row(ui, 20.0, self.sel.contains(&o.dnt));
-                        icons::paint(&p, Rect::from_min_size(pos2(rect.min.x + 4.0, rect.min.y + 2.0), vec2(16.0, 16.0)), icons::Kind::Gpo);
-                        p.text(pos2(rect.min.x + 26.0, rect.center().y), Align2::LEFT_CENTER, name, font.clone(), TEXT);
+                        let (rect, resp, p) = row(ui, 20.0, self.obj == Some(o.dnt));
+                        draw_check(&p, rect, self.sel.contains(&o.dnt));
+                        icons::paint(&p, Rect::from_min_size(pos2(rect.min.x + 24.0, rect.min.y + 2.0), vec2(16.0, 16.0)), icons::Kind::Gpo);
+                        p.text(pos2(rect.min.x + 46.0, rect.center().y), Align2::LEFT_CENTER, name, font.clone(), TEXT);
                         if resp.clicked() {
-                            let m = ui.input(|i| i.modifiers);
-                            handle_select(&mut self.sel, &mut self.anchor, &order, vk, m);
-                            self.gpo_sel = Some(k);
-                            self.obj = Some(o.dnt);
-                            self.gpo_files = self.policies.as_ref().map(|pp| gpo_files(&pp.join(&o.name))).unwrap_or_default();
+                            let on_box = resp.interact_pointer_pos().map_or(false, |pp| pp.x < rect.min.x + 22.0);
+                            if on_box {
+                                if !self.sel.remove(&o.dnt) { self.sel.insert(o.dnt); }
+                            } else {
+                                self.gpo_sel = Some(k);
+                                self.obj = Some(o.dnt);
+                                self.gpo_files = self.policies.as_ref().map(|pp| gpo_files(&pp.join(&o.name))).unwrap_or_default();
+                            }
                         }
                     }
                 });
             });
+            self.tree_frac = (tr.response.rect.width() / sw).clamp(0.1, 0.6);
         }
 
-        egui::SidePanel::right("attrs").resizable(true).default_width(520.0).frame(pane_frame()).show(ctx, |ui| {
+        let ar = egui::SidePanel::right(egui::Id::new(("attrs", bucket))).resizable(true)
+            .default_width(self.attr_frac * sw).width_range(sw * 0.15..=sw * 0.7).frame(pane_frame()).show(ctx, |ui| {
             if self.obj.is_none() {
                 ui.label(t(l, K::SelectObj));
                 return;
             }
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("attr_grid").striped(true).num_columns(2).min_col_width(150.0).show(ui, |ui| {
+            let aw = ui.available_width();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("attr_grid").striped(true).num_columns(2)
+                    .min_col_width(aw * 0.32).max_col_width(aw * 0.64).show(ui, |ui| {
                     ui.strong(t(l, K::Attribute));
                     ui.strong(t(l, K::Value));
                     ui.end_row();
@@ -535,6 +561,7 @@ impl App {
                 });
             });
         });
+        self.attr_frac = (ar.response.rect.width() / sw).clamp(0.15, 0.7);
 
         egui::CentralPanel::default().frame(pane_frame()).show(ctx, |ui| {
             if self.view == View::Gpo {
@@ -589,12 +616,19 @@ impl App {
                 ui.text_edit_singleline(&mut self.search);
                 ui.label(format!("{} {}", self.list.len(), t(l, K::Objects)));
             });
-            let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+            let (hr, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
             {
+                let all = !self.list.is_empty() && self.list.iter().all(|&j| self.sel.contains(&db.objs[j].dnt));
+                if hresp.clicked() && hresp.interact_pointer_pos().map_or(false, |pp| pp.x < hr.min.x + 22.0) {
+                    for &j in &self.list {
+                        if all { self.sel.remove(&db.objs[j].dnt); } else { self.sel.insert(db.objs[j].dnt); }
+                    }
+                }
                 let p = ui.painter_at(hr);
                 p.rect_filled(hr, 0.0, HEADER);
                 p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, LINE));
-                for (x, s) in [(26.0, K::ColName), (340.0, K::ColType), (500.0, K::ColDesc)] {
+                draw_check(&p, hr, all);
+                for (x, s) in [(46.0, K::ColName), (360.0, K::ColType), (520.0, K::ColDesc)] {
                     p.text(pos2(hr.min.x + x, hr.center().y), Align2::LEFT_CENTER, t(l, s), font.clone(), TEXT);
                 }
             }
@@ -603,23 +637,25 @@ impl App {
                     let i = self.list[k];
                     let o = &db.objs[i];
                     let dnt = o.dnt;
-                    let (rect, resp, p) = row(ui, 20.0, self.sel.contains(&dnt));
-                    icons::paint(&p, Rect::from_min_size(pos2(rect.min.x + 4.0, rect.min.y + 2.0), vec2(16.0, 16.0)), kind_for(db, i));
+                    let (rect, resp, p) = row(ui, 20.0, self.obj == Some(dnt));
+                    draw_check(&p, rect, self.sel.contains(&dnt));
+                    icons::paint(&p, Rect::from_min_size(pos2(rect.min.x + 24.0, rect.min.y + 2.0), vec2(16.0, 16.0)), kind_for(db, i));
                     let cy = rect.center().y;
-                    p.text(pos2(rect.min.x + 26.0, cy), Align2::LEFT_CENTER, db.label_plain(i), font.clone(), TEXT);
-                    p.text(pos2(rect.min.x + 340.0, cy), Align2::LEFT_CENTER, db.class_of(i), font.clone(), TEXT);
+                    p.text(pos2(rect.min.x + 46.0, cy), Align2::LEFT_CENTER, db.label_plain(i), font.clone(), TEXT);
+                    p.text(pos2(rect.min.x + 360.0, cy), Align2::LEFT_CENTER, db.class_of(i), font.clone(), TEXT);
                     let d = self.desc.entry(dnt).or_insert_with(|| db.description(dnt));
-                    p.text(pos2(rect.min.x + 500.0, cy), Align2::LEFT_CENTER, d.as_str(), font.clone(), GREY);
+                    p.text(pos2(rect.min.x + 520.0, cy), Align2::LEFT_CENTER, d.as_str(), font.clone(), GREY);
                     if resp.clicked() {
-                        let m = ui.input(|i| i.modifiers);
-                        let order: Vec<i32> = self.list.iter().map(|&j| db.objs[j].dnt).collect();
-                        handle_select(&mut self.sel, &mut self.anchor, &order, k, m);
-                        self.obj = Some(dnt);
+                        let on_box = resp.interact_pointer_pos().map_or(false, |pp| pp.x < rect.min.x + 22.0);
+                        if on_box {
+                            if !self.sel.remove(&dnt) { self.sel.insert(dnt); }
+                        } else {
+                            self.obj = Some(dnt);
+                        }
                     }
                     if resp.double_clicked() {
                         self.cont = Some(dnt);
                         self.obj = Some(dnt);
-                        self.sel.clear();
                         self.search.clear();
                         expand_to(db, dnt, &mut self.expanded);
                     }
@@ -676,7 +712,7 @@ fn setup(ctx: &egui::Context) {
     v.panel_fill = grey;
     v.window_fill = grey;
     v.extreme_bg_color = Color32::WHITE;
-    v.faint_bg_color = Color32::from_rgb(0xF7, 0xF7, 0xF7);
+    v.faint_bg_color = Color32::from_rgb(0xE8, 0xEE, 0xF7);
     v.selection.bg_fill = SEL;
     v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0x00, 0x78, 0xD7));
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD0, 0xD0));

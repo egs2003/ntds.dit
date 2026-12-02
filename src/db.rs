@@ -30,6 +30,7 @@ pub struct Db {
     pub children: HashMap<i32, Vec<usize>>,
     pub tree_kids: HashMap<i32, Vec<usize>>,
     pub roots: Vec<usize>,
+    pub heads: HashSet<i32>,
     class_names: HashMap<u32, String>,
     attr_names: HashMap<u32, String>,
     attr_syntax: HashMap<u32, u32>,
@@ -222,9 +223,31 @@ impl Db {
         let idx: HashMap<i32, usize> = objs.iter().enumerate().map(|(i, o)| (o.dnt, i)).collect();
         let mut children: HashMap<i32, Vec<usize>> = HashMap::new();
         let mut roots = vec![];
-        let heads: HashSet<i32> = objs.iter()
-            .filter(|o| o.dnt > 2 && o.rdn != 0 && !o.name.is_empty() && o.nc == o.dnt && !o.classes.is_empty())
-            .map(|o| o.dnt).collect();
+        let valid = |d: i32| idx.get(&d).map_or(false, |&i| {
+            let o = &objs[i];
+            o.dnt > 2 && o.rdn != 0 && !o.name.is_empty() && !o.classes.is_empty()
+        });
+        // naming context heads = targets of the nCName attribute of crossRef objects
+        let mut heads: HashSet<i32> = HashSet::new();
+        let ncname = attr_names.iter().find(|(_, n)| n.eq_ignore_ascii_case("nCName")).map(|(k, _)| *k);
+        let xref = class_names.iter().find(|(_, n)| n.eq_ignore_ascii_case("crossRef")).map(|(k, _)| *k);
+        if let (Some(nc), Some(xr)) = (ncname, xref) {
+            if let Some(&(id, _, _)) = by_num.get(&nc) {
+                for o in objs.iter().filter(|o| o.classes.contains(&xr)) {
+                    if dt.seek_i32(o.dnt) {
+                        if let Some(b) = dt.get(id, 1) {
+                            if b.len() >= 4 {
+                                let d = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                                if valid(d) { heads.insert(d); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if heads.is_empty() {
+            heads = objs.iter().filter(|o| valid(o.dnt) && o.nc == o.dnt).map(|o| o.dnt).collect();
+        }
         let use_nc = !heads.is_empty();
         for (i, o) in objs.iter().enumerate() {
             if o.dnt <= 2 || o.rdn == 0 || o.name.is_empty() { continue; }
@@ -250,7 +273,7 @@ impl Db {
         }
         let mut db = Db { dt, _ese: ese, att_cols, objs, idx, children, tree_kids, roots,
                 class_names, attr_names, attr_syntax, link_names, links,
-                gpos: vec![], gp_links: vec![], sds, member_base, rev_members };
+                gpos: vec![], gp_links: vec![], sds, member_base, rev_members, heads };
         let mut gpos: Vec<(usize, String)> = gpo_c
             .into_iter()
             .filter(|(i, _)| db.class_of(*i).eq_ignore_ascii_case("groupPolicyContainer"))
@@ -371,8 +394,7 @@ impl Db {
     }
 
     pub fn is_nc_head(&self, i: usize) -> bool {
-        let o = &self.objs[i];
-        o.nc == o.dnt && !o.classes.is_empty()
+        self.heads.contains(&self.objs[i].dnt)
     }
 
     /// Kind of partition if object `i` is a naming context head.

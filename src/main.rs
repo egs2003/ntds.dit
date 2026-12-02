@@ -70,6 +70,9 @@ struct App {
     attrs: Vec<(String, String)>,
     desc: HashMap<i32, String>,
     attr_frac: f32,
+    attr_col: f32,
+    col_name: f32,
+    col_type: f32,
     tree_frac: f32,
     gpo_sel: Option<usize>,
     gpo_filter: String,
@@ -104,6 +107,9 @@ impl Default for App {
             attrs: vec![],
             desc: HashMap::new(),
             attr_frac: 0.38,
+            attr_col: 0.34,
+            col_name: 300.0,
+            col_type: 170.0,
             tree_frac: 0.22,
             gpo_sel: None,
             gpo_filter: String::new(),
@@ -545,20 +551,45 @@ impl App {
                 return;
             }
             let aw = ui.available_width();
+            let (hr, _) = ui.allocate_exact_size(vec2(aw, 22.0), Sense::hover());
+            let xs = hr.min.x + (aw * self.attr_col).clamp(60.0, (aw - 60.0).max(61.0));
+            {
+                let p = ui.painter_at(hr);
+                p.rect_filled(hr, 0.0, HEADER);
+                p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, LINE));
+                p.line_segment([pos2(xs, hr.min.y), pos2(xs, hr.max.y)], Stroke::new(1.0, LINE));
+                p.text(pos2(hr.min.x + 6.0, hr.center().y), Align2::LEFT_CENTER, t(l, K::Attribute), font.clone(), TEXT);
+                p.text(pos2(xs + 6.0, hr.center().y), Align2::LEFT_CENTER, t(l, K::Value), font.clone(), TEXT);
+            }
+            let sp = ui.interact(
+                Rect::from_center_size(pos2(xs, hr.center().y), vec2(8.0, hr.height())),
+                ui.make_persistent_id("attr_split"), Sense::drag());
+            if sp.hovered() || sp.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
+            if sp.dragged() { self.attr_col = ((xs - hr.min.x + sp.drag_delta().x) / aw).clamp(0.1, 0.8); }
+            let name_w = (xs - hr.min.x - 12.0).max(20.0);
+            let val_w = (hr.max.x - xs - 12.0).max(20.0);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("attr_grid").striped(true).num_columns(2)
-                    .min_col_width(aw * 0.32).max_col_width(aw * 0.64).show(ui, |ui| {
-                    ui.strong(t(l, K::Attribute));
-                    ui.strong(t(l, K::Value));
-                    ui.end_row();
-                    let mut prev = "";
-                    for (n, v) in &self.attrs {
-                        if n.as_str() == prev { ui.label(""); } else { ui.add(egui::Label::new(n).selectable(true)); }
-                        prev = n.as_str();
-                        ui.add(egui::Label::new(v).selectable(true));
-                        ui.end_row();
-                    }
-                });
+                let mut prev = "";
+                let mut grp = 0usize;
+                for (n, v) in &self.attrs {
+                    let show_name = n.as_str() != prev;
+                    prev = n.as_str();
+                    if show_name { grp += 1; }
+                    let gn = ui.fonts(|f| f.layout(if show_name { n.clone() } else { String::new() }, font.clone(), TEXT, name_w));
+                    let gv = ui.fonts(|f| f.layout(v.clone(), font.clone(), TEXT, val_w));
+                    let h = gn.size().y.max(gv.size().y) + 4.0;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(aw, h), Sense::click());
+                    let bg = if grp % 2 == 0 { Color32::WHITE } else { Color32::from_rgb(0xE9, 0xF0, 0xF9) };
+                    let p = ui.painter_at(rect);
+                    p.rect_filled(rect, 0.0, bg);
+                    if resp.hovered() { p.rect_filled(rect, 0.0, HOVER); }
+                    p.galley(pos2(rect.min.x + 6.0, rect.min.y + 2.0), gn, TEXT);
+                    p.galley(pos2(xs + 6.0, rect.min.y + 2.0), gv, TEXT);
+                    resp.context_menu(|ui| {
+                        if ui.button("Copy value").clicked() { ui.ctx().copy_text(v.clone()); ui.close_menu(); }
+                        if ui.button("Copy attribute and value").clicked() { ui.ctx().copy_text(format!("{n}: {v}")); ui.close_menu(); }
+                    });
+                }
             });
         });
         self.attr_frac = (ar.response.rect.width() / sw).clamp(0.15, 0.7);
@@ -628,8 +659,23 @@ impl App {
                 p.rect_filled(hr, 0.0, HEADER);
                 p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, LINE));
                 draw_check(&p, hr, all);
-                for (x, s) in [(46.0, K::ColName), (360.0, K::ColType), (520.0, K::ColDesc)] {
-                    p.text(pos2(hr.min.x + x, hr.center().y), Align2::LEFT_CENTER, t(l, s), font.clone(), TEXT);
+                let x1 = hr.min.x + 46.0 + self.col_name;
+                let x2 = x1 + self.col_type;
+                for (x, s) in [(hr.min.x + 46.0, K::ColName), (x1 + 6.0, K::ColType), (x2 + 6.0, K::ColDesc)] {
+                    p.text(pos2(x, hr.center().y), Align2::LEFT_CENTER, t(l, s), font.clone(), TEXT);
+                }
+                p.line_segment([pos2(x1, hr.min.y), pos2(x1, hr.max.y)], Stroke::new(1.0, LINE));
+                p.line_segment([pos2(x2, hr.min.y), pos2(x2, hr.max.y)], Stroke::new(1.0, LINE));
+            }
+            for (idn, which) in [("col_split_1", 0), ("col_split_2", 1)] {
+                let x = hr.min.x + 46.0 + self.col_name + if which == 1 { self.col_type } else { 0.0 };
+                let sp = ui.interact(Rect::from_center_size(pos2(x, hr.center().y), vec2(8.0, hr.height())),
+                    ui.make_persistent_id(idn), Sense::drag());
+                if sp.hovered() || sp.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
+                if sp.dragged() {
+                    let dx = sp.drag_delta().x;
+                    if which == 0 { self.col_name = (self.col_name + dx).clamp(60.0, 1500.0); }
+                    else { self.col_type = (self.col_type + dx).clamp(60.0, 1000.0); }
                 }
             }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, self.list.len(), |ui, range| {
@@ -641,10 +687,14 @@ impl App {
                     draw_check(&p, rect, self.sel.contains(&dnt));
                     icons::paint(&p, Rect::from_min_size(pos2(rect.min.x + 24.0, rect.min.y + 2.0), vec2(16.0, 16.0)), kind_for(db, i));
                     let cy = rect.center().y;
-                    p.text(pos2(rect.min.x + 46.0, cy), Align2::LEFT_CENTER, db.label_plain(i), font.clone(), TEXT);
-                    p.text(pos2(rect.min.x + 360.0, cy), Align2::LEFT_CENTER, db.class_of(i), font.clone(), TEXT);
+                    let x0 = rect.min.x + 46.0;
+                    let x1 = x0 + self.col_name;
+                    let x2 = x1 + self.col_type;
+                    let cell = |a: f32, b: f32| p.with_clip_rect(Rect::from_min_max(pos2(a, rect.min.y), pos2(b.max(a), rect.max.y)));
+                    cell(x0, x1 - 6.0).text(pos2(x0, cy), Align2::LEFT_CENTER, db.label_plain(i), font.clone(), TEXT);
+                    cell(x1 + 6.0, x2 - 6.0).text(pos2(x1 + 6.0, cy), Align2::LEFT_CENTER, db.class_of(i), font.clone(), TEXT);
                     let d = self.desc.entry(dnt).or_insert_with(|| db.description(dnt));
-                    p.text(pos2(rect.min.x + 520.0, cy), Align2::LEFT_CENTER, d.as_str(), font.clone(), GREY);
+                    cell(x2 + 6.0, rect.max.x).text(pos2(x2 + 6.0, cy), Align2::LEFT_CENTER, d.as_str(), font.clone(), GREY);
                     if resp.clicked() {
                         let on_box = resp.interact_pointer_pos().map_or(false, |pp| pp.x < rect.min.x + 22.0);
                         if on_box {

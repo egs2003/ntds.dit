@@ -52,6 +52,12 @@ pub fn le(b: &[u8]) -> u32 {
     u32::from_le_bytes(a)
 }
 
+pub fn le64(b: &[u8]) -> u64 {
+    let mut a = [0u8; 8];
+    for (i, x) in b.iter().take(8).enumerate() { a[i] = *x; }
+    u64::from_le_bytes(a)
+}
+
 pub fn utf16(b: &[u8]) -> String {
     let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     String::from_utf16_lossy(&u)

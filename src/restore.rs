@@ -13,6 +13,7 @@ pub struct Item {
     pub members: Vec<String>,
     pub member_of: Vec<String>,
     pub gpo: Option<String>,
+    pub sd: Option<Vec<u8>>,
     dnt: i32,
 }
 
@@ -20,6 +21,7 @@ pub struct Opts {
     pub password: Option<String>,
     pub sysvol_src: Option<PathBuf>,
     pub domain: String,
+    pub dry_run: bool,
 }
 
 const DENY: &[&str] = &[
@@ -78,7 +80,7 @@ fn add_node(db: &Db, i: usize, with_children: bool, seen: &mut HashSet<i32>, ord
     }
 }
 
-pub fn build_plan(db: &Db, sel: &[i32], target: Option<&str>, children: bool, memberships: bool) -> Vec<Item> {
+pub fn build_plan(db: &Db, sel: &[i32], target: Option<&str>, children: bool, memberships: bool, acls: bool) -> Vec<Item> {
     let selset: HashSet<i32> = sel.iter().copied().collect();
     let mut order = vec![];
     let mut seen = HashSet::new();
@@ -111,7 +113,8 @@ pub fn build_plan(db: &Db, sel: &[i32], target: Option<&str>, children: bool, me
             uac = v.first().and_then(|b| String::from_utf8_lossy(b).parse::<u32>().ok());
         }
         let gpo = if class.eq_ignore_ascii_case("groupPolicyContainer") { Some(o.name.clone()) } else { None };
-        items.push(Item { dn, class, attrs, uac, members: vec![], member_of: vec![], gpo, dnt: o.dnt });
+        let sd = if acls { db.sd_of(o.dnt) } else { None };
+        items.push(Item { dn, class, attrs, uac, members: vec![], member_of: vec![], gpo, sd, dnt: o.dnt });
     }
     let name_of = |d: i32| map.get(&d).cloned().unwrap_or_else(|| db.dn(d));
     for it in items.iter_mut() {
@@ -234,7 +237,7 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<usize> {
     for e in std::fs::read_dir(src)?.flatten() {
         let p = e.path();
         let t = dst.join(e.file_name());
-        if p.is_dir() { n += copy_dir(&p, &t)?; } else { std::fs::copy(&p, &t)?; n += 1; }
+        if p.is_dir() { n += copy_dir(&p, &t)?; } else if !t.exists() { std::fs::copy(&p, &t)?; n += 1; } // never overwrite
     }
     Ok(n)
 }
@@ -256,6 +259,13 @@ pub fn execute(items: Vec<Item>, opts: Opts, log: &dyn Fn(String)) {
             skipped += 1;
             continue;
         }
+        if opts.dry_run {
+            log(format!("WOULD CREATE: {}  [{} attributes{}{}]", it.dn, it.attrs.len(),
+                if it.sd.is_some() { ", ACL" } else { "" },
+                if it.members.is_empty() { String::new() } else { format!(", {} members", it.members.len()) }));
+            ok += 1;
+            continue;
+        }
         let is_user = it.class.eq_ignore_ascii_case("user") || it.class.eq_ignore_ascii_case("inetOrgPerson");
         let mut mods: Vec<Mod> = vec![(0, "objectClass".into(), vec![it.class.clone().into_bytes()])];
         for (n, v) in &it.attrs { mods.push((0, n.clone(), v.clone())); }
@@ -264,7 +274,15 @@ pub fn execute(items: Vec<Item>, opts: Opts, log: &dyn Fn(String)) {
             (false, Some(u)) => mods.push((0, "userAccountControl".into(), vec![u.to_string().into_bytes()])),
             _ => {}
         }
-        if let Err(e) = ld.add(&it.dn, &mods) {
+        if let Some(sd) = &it.sd { mods.push((0, "nTSecurityDescriptor".into(), vec![sd.clone()])); }
+        let mut res = ld.add(&it.dn, &mods);
+        let sd_err = if it.sd.is_some() { res.as_ref().err().cloned() } else { None };
+        if let Some(e1) = sd_err {
+            mods.pop();
+            res = ld.add(&it.dn, &mods);
+            if res.is_ok() { log(format!("  WARN: ACL not applied ({e1}) - default permissions used")); }
+        }
+        if let Err(e) = res {
             log(format!("FAIL: {} -> {e}", it.dn));
             failed += 1;
             continue;
@@ -317,5 +335,9 @@ pub fn execute(items: Vec<Item>, opts: Opts, log: &dyn Fn(String)) {
             }
         }
     }
-    log(format!("Finished: {ok} created, {skipped} skipped, {failed} failed"));
+    if opts.dry_run {
+        log(format!("Preview finished: {ok} would be created, {skipped} already exist (skipped). Nothing was changed."));
+    } else {
+        log(format!("Finished: {ok} created, {skipped} skipped, {failed} failed"));
+    }
 }

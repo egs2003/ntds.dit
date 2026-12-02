@@ -1,6 +1,6 @@
 //! In-memory model of an NTDS.dit: object tree, schema names, links, attributes.
-use crate::ese::{le, text, Col, Ese, Table};
-use std::collections::HashMap;
+use crate::ese::{le, le64, text, Col, Ese, Table};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub struct Obj {
@@ -37,10 +37,33 @@ pub struct Db {
     links: HashMap<i32, Vec<(u32, i32)>>,
     pub gpos: Vec<(usize, String)>, // object index, displayName
     pub gp_links: Vec<GpLink>,
+    sds: HashMap<u64, Vec<u8>>,
     member_base: Option<u32>,
     rev_members: HashMap<i32, Vec<i32>>,
 }
 unsafe impl Send for Db {}
+
+fn norm_sd(b: &[u8]) -> Option<Vec<u8>> {
+    for k in 0..b.len().min(48) {
+        if b.len() < k + 20 { break; }
+        let s = &b[k..];
+        if s[0] != 1 || s[1] != 0 || s[3] & 0x80 == 0 { continue; }
+        let u = |o: usize| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]) as usize;
+        let (ow, gr, sa, da) = (u(4), u(8), u(12), u(16));
+        if ow == 0 || ow + 8 > s.len() || (gr != 0 && gr + 8 > s.len())
+            || (da != 0 && da + 8 > s.len()) || (sa != 0 && sa + 8 > s.len()) { continue; }
+        let sid_end = |o: usize| if o == 0 { 0 } else { o + 8 + 4 * (s[o + 1] as usize) };
+        let acl_end = |o: usize| if o == 0 { 0 } else { o + u16::from_le_bytes([s[o + 2], s[o + 3]]) as usize };
+        let end = [sid_end(ow), sid_end(gr), acl_end(sa), acl_end(da), 20].into_iter().max().unwrap();
+        if end > s.len() { continue; }
+        let mut v = s[..end].to_vec();
+        v[12..16].copy_from_slice(&[0, 0, 0, 0]); // drop SACL (needs special privilege)
+        let c = u16::from_le_bytes([v[2], v[3]]) & !0x0010;
+        v[2..4].copy_from_slice(&c.to_le_bytes());
+        return Some(v);
+    }
+    None
+}
 
 fn parse_col(name: &str) -> Option<u32> {
     name.strip_prefix("ATT")?.get(1..)?.parse().ok()
@@ -155,7 +178,7 @@ impl Db {
                 if !g.trim().is_empty() { gpl.push((objs.len(), g)); }
             }
             if name.len() == 38 && name.starts_with('{') && name.ends_with('}') {
-                gpo_c.push((objs.len(), s(13).unwrap_or_default()));
+                gpo_c.push((objs.len(), s(131085).unwrap_or_default()));
             }
             objs.push(Obj { dnt, pdnt, name, rdn, classes, deleted, nc });
             if objs.len() % 5000 == 0 { prog(format!("Reading objects... {}", objs.len())); }
@@ -181,14 +204,33 @@ impl Db {
             }
         }
 
+        let mut sds: HashMap<u64, Vec<u8>> = HashMap::new();
+        if let Ok(st) = Table::open(&ese, "sd_table") {
+            if let Ok(sc) = st.columns() {
+                let f = |n: &str| sc.iter().find(|c| c.name == n).map(|c| c.id);
+                if let (Some(a), Some(b)) = (f("sd_id"), f("sd_value")) {
+                    let mut ok = st.first();
+                    while ok {
+                        if let (Some(i), Some(v)) = (st.get(a, 1), st.get(b, 1)) { sds.insert(le64(&i), v); }
+                        ok = st.next();
+                    }
+                }
+            }
+        }
+
         prog("Building tree...".into());
         let idx: HashMap<i32, usize> = objs.iter().enumerate().map(|(i, o)| (o.dnt, i)).collect();
         let mut children: HashMap<i32, Vec<usize>> = HashMap::new();
         let mut roots = vec![];
+        let heads: HashSet<i32> = objs.iter()
+            .filter(|o| o.dnt > 2 && o.rdn != 0 && !o.name.is_empty() && o.nc == o.dnt && !o.classes.is_empty())
+            .map(|o| o.dnt).collect();
+        let use_nc = !heads.is_empty();
         for (i, o) in objs.iter().enumerate() {
             if o.dnt <= 2 || o.rdn == 0 || o.name.is_empty() { continue; }
+            if use_nc && heads.contains(&o.dnt) { roots.push(i); continue; }
             let parent_ok = o.pdnt > 2 && idx.get(&o.pdnt).map_or(false, |&p| objs[p].rdn != 0);
-            if parent_ok { children.entry(o.pdnt).or_default().push(i); } else { roots.push(i); }
+            if parent_ok { children.entry(o.pdnt).or_default().push(i); } else if !use_nc { roots.push(i); }
         }
         let key = |i: &usize| objs[*i].name.to_lowercase();
         roots.sort_by_key(key);
@@ -208,7 +250,7 @@ impl Db {
         }
         let mut db = Db { dt, _ese: ese, att_cols, objs, idx, children, tree_kids, roots,
                 class_names, attr_names, attr_syntax, link_names, links,
-                gpos: vec![], gp_links: vec![], member_base, rev_members };
+                gpos: vec![], gp_links: vec![], sds, member_base, rev_members };
         let mut gpos: Vec<(usize, String)> = gpo_c
             .into_iter()
             .filter(|(i, _)| db.class_of(*i).eq_ignore_ascii_case("groupPolicyContainer"))
@@ -226,9 +268,41 @@ impl Db {
                 gp_links.push(GpLink { target: *tgt, guid, enabled: o & 1 == 0, enforced: o & 2 != 0, order: n - k });
             }
         }
+        {
+            let mut keyed: Vec<(usize, (u8, String))> = db.roots.iter()
+                .map(|&i| (i, (db.part_rank(i), db.dn(db.objs[i].dnt).to_lowercase()))).collect();
+            keyed.sort_by(|a, b| a.1.cmp(&b.1));
+            db.roots = keyed.into_iter().map(|x| x.0).collect();
+        }
         db.gpos = gpos;
         db.gp_links = gp_links;
         Ok(db)
+    }
+
+    pub fn part_rank(&self, i: usize) -> u8 {
+        match self.partition(i) {
+            Some("Domain partition") => 0,
+            Some("Configuration partition") => 1,
+            Some("Schema partition") => 2,
+            Some("Domain DNS Zones partition") => 3,
+            Some("Forest DNS Zones partition") => 4,
+            _ => 5,
+        }
+    }
+
+    pub fn description(&self, dnt: i32) -> String {
+        if !self.dt.seek_i32(dnt) { return String::new(); }
+        self.att_cols.iter().find(|c| c.1 == 13)
+            .and_then(|&(id, _, _, cp)| self.dt.get(id, 1).map(|b| text(&b, cp)))
+            .unwrap_or_default()
+    }
+
+    /// Self-relative security descriptor from sd_table (SACL removed).
+    pub fn sd_of(&self, dnt: i32) -> Option<Vec<u8>> {
+        if !self.dt.seek_i32(dnt) { return None; }
+        let id = self.att_cols.iter().find(|c| c.1 == 131353)?.0;
+        let raw = self.dt.get(id, 1)?;
+        norm_sd(self.sds.get(&le64(&raw))?)
     }
 
     pub fn members(&self, dnt: i32) -> Vec<i32> {
@@ -338,6 +412,12 @@ impl Db {
     pub fn label(&self, i: usize) -> String {
         let o = &self.objs[i];
         format!("{}={}{}", rdn_prefix(o.rdn), o.name, if o.deleted { " (deleted)" } else { "" })
+    }
+
+    /// Name without the RDN type prefix (like ADUC shows it).
+    pub fn label_plain(&self, i: usize) -> String {
+        let o = &self.objs[i];
+        format!("{}{}", o.name, if o.deleted { " (deleted)" } else { "" })
     }
 
     pub fn class_of(&self, i: usize) -> String {

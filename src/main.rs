@@ -575,20 +575,23 @@ impl App {
                     let show_name = n.as_str() != prev;
                     prev = n.as_str();
                     if show_name { grp += 1; }
-                    let gn = ui.fonts(|f| f.layout(if show_name { n.clone() } else { String::new() }, font.clone(), TEXT, name_w));
-                    let gv = ui.fonts(|f| f.layout(v.clone(), font.clone(), TEXT, val_w));
-                    let h = gn.size().y.max(gv.size().y) + 4.0;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(aw, h), Sense::click());
+                    let flat = v.replace(['\r', '\n'], " ");
+                    let gn = ui.fonts(|f| f.layout_no_wrap(if show_name { n.clone() } else { String::new() }, font.clone(), TEXT));
+                    let gv = ui.fonts(|f| f.layout_no_wrap(flat, font.clone(), TEXT));
+                    let trunc = gn.size().x > name_w || gv.size().x > val_w;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(aw, 20.0), Sense::click());
                     let bg = if grp % 2 == 0 { Color32::WHITE } else { Color32::from_rgb(0xE9, 0xF0, 0xF9) };
                     let p = ui.painter_at(rect);
                     p.rect_filled(rect, 0.0, bg);
                     if resp.hovered() { p.rect_filled(rect, 0.0, HOVER); }
-                    p.galley(pos2(rect.min.x + 6.0, rect.min.y + 2.0), gn, TEXT);
-                    p.galley(pos2(xs + 6.0, rect.min.y + 2.0), gv, TEXT);
+                    let clip = |a: f32, b: f32| p.with_clip_rect(Rect::from_min_max(pos2(a, rect.min.y), pos2(b.max(a), rect.max.y)));
+                    clip(rect.min.x, xs - 6.0).galley(pos2(rect.min.x + 6.0, rect.min.y + 2.0), gn, TEXT);
+                    clip(xs + 6.0, rect.max.x).galley(pos2(xs + 6.0, rect.min.y + 2.0), gv, TEXT);
                     resp.context_menu(|ui| {
                         if ui.button("Copy value").clicked() { ui.ctx().copy_text(v.clone()); ui.close_menu(); }
                         if ui.button("Copy attribute and value").clicked() { ui.ctx().copy_text(format!("{n}: {v}")); ui.close_menu(); }
                     });
+                    if trunc { resp.on_hover_text(format!("{n}: {v}")); }
                 }
             });
         });
